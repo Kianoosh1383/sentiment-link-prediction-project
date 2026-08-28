@@ -1,93 +1,49 @@
-# src/model.py
-
-from sklearn.ensemble import RandomForestClassifier
-from sklearn.model_selection import train_test_split
-from sklearn.metrics import classification_report, accuracy_score, confusion_matrix
-import pandas as pd
-from feature_engineering import create_features
-def train_link_prediction_model(X, y):
-    """
-    This function splits data into training and testing sets,
-    trains a Random Forest model, and evaluates its performance.
-    """
-    
-    # 1. Split data into training (80%) and testing (20%) sets
-    # random_state=42 ensures reproducibility of results
-    X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42)
-    
-    print(f"--- Training model with {len(X_train)} samples ---")
-    
-    # 2. Define Random Forest Classifier
-    # n_estimators is the number of trees in the forest
-    model = RandomForestClassifier(n_estimators=100, random_state=42)
-    
-    # 3. Train the model
-    model.fit(X_train, y_train)
-    
-    # 4. Predict on the test set for evaluation
-    y_pred = model.predict(X_test)
-    
-    # 5. Print evaluation metrics
-    print("\n[Model Evaluation Results]")
-    print(f"Overall Accuracy: {accuracy_score(y_test, y_pred):.2f}")
-    print("\nClassification Report:")
-    print(classification_report(y_test, y_pred))
-    
-    # 6. Feature Importance analysis
-    # This shows which features contributed most to the prediction
-    features_names = ['Sentiment Diff', 'Common Neighbors', 'Jaccard']
-    importances = model.feature_importances_
-    
-    print("\n[Feature Importances]")
-    for name, importance in zip(features_names, importances):
-        print(f"{name}: {importance:.4f}")
-        
-    return model, X_test, y_test
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch_geometric.nn import GATConv, GCNConv
 
 
-def predict_link(model, feature_vector):
-    """
-    this function is used to check whether two users can be paired or not
-    """
-    prediction = model.predict([feature_vector])
-    probability = model.predict_proba([feature_vector])
-    return prediction[0], probability[0]
-# def predict_link_between_users(model, user_a, user_b, G, user_sentiment):
-#     """
-#     Predict whether a link can exist between two users.
+class DualChannelGNNPredictor(nn.Module):
+    def __init__(self, in_channels, hidden_channels, out_channels):
+        super().__init__()
 
-#     Parameters:
-#         model: Trained machine learning model
-#         user_a (str): First user
-#         user_b (str): Second user
-#         G (networkx.Graph): User graph
-#         user_sentiment (dict): Dictionary of user sentiment scores
+        # کانال ساختاری (GCN)
+        self.struct_conv1 = GCNConv(in_channels, hidden_channels)
+        self.struct_conv2 = GCNConv(hidden_channels, out_channels)
 
-#     Returns:
-#         dict: Prediction result including features and probabilities
-#     """
+        # کانال محتوایی با توجه (GAT)
+        self.content_conv1 = GATConv(
+            in_channels, hidden_channels, heads=2, concat=False
+        )
+        self.content_conv2 = GATConv(
+            hidden_channels, out_channels, heads=1, concat=False
+        )
 
-#     # Check whether both users exist in the graph
-#     if user_a not in G.nodes or user_b not in G.nodes:
-#         return {
-#             "error": "One or both users are not present in the graph."
-#         }
+        # دکودر MLP
+        combined_dim = (out_channels * 2) * 2
+        self.mlp = nn.Sequential(
+            nn.Linear(combined_dim, hidden_channels),
+            nn.ReLU(),
+            nn.Dropout(0.3),
+            nn.Linear(hidden_channels, 1),
+        )
 
-#     # Extract features for the user pair
-#     features = create_features(user_a, user_b, G, user_sentiment)
+    # ✅ دریافت ۳ ورودی: ویژگی گره‌ها، یال‌های ساختاری، یال‌های محتوایی
+    def encode(self, x, edge_index_struct, edge_index_content):
+        # پردازش کانال ساختاری
+        z_struct = F.relu(self.struct_conv1(x, edge_index_struct))
+        z_struct = self.struct_conv2(z_struct, edge_index_struct)
 
-#     # Make prediction
-#     prediction = model.predict([features])[0]
-#     probability = model.predict_proba([features])[0]
+        # پردازش کانال محتوایی
+        z_content = F.relu(self.content_conv1(x, edge_index_content))
+        z_content = self.content_conv2(z_content, edge_index_content)
 
-#     # Return structured result
-#     return {
-#         "user_a": user_a,
-#         "user_b": user_b,
-#         "sentiment_diff": features[0],
-#         "common_neighbors": features[1],
-#         "jaccard": features[2],
-#         "prediction": int(prediction),
-#         "probability_no_link": float(probability[0]),
-#         "probability_link": float(probability[1])
-#     }
+        # تلفیق دو کانال
+        z_fused = torch.cat([z_struct, z_content], dim=-1)
+        return z_fused
+
+    def decode(self, z, edge_label_index):
+        src, dst = edge_label_index[0], edge_label_index[1]
+        edge_features = torch.cat([z[src], z[dst]], dim=-1)
+        return self.mlp(edge_features).squeeze()
